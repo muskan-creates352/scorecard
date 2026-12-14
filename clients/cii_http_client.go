@@ -33,17 +33,35 @@ type httpClientCIIBestPractices struct {
 }
 
 type expBackoffTransport struct {
-	numRetries uint8
+	numRetries     uint8
+	innerTransport http.RoundTripper
 }
 
 func (transport *expBackoffTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	innerTransport := transport.innerTransport
+	if innerTransport == nil {
+		innerTransport = http.DefaultTransport
+	}
+
 	for i := 0; i < int(transport.numRetries); i++ {
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := innerTransport.RoundTrip(req)
 		if err != nil || resp.StatusCode != http.StatusTooManyRequests {
 			//nolint:wrapcheck
 			return resp, err
 		}
-		time.Sleep(time.Duration(math.Pow(2, float64(i))) * time.Second)
+		if resp.Body != nil {
+			if err := resp.Body.Close(); err != nil {
+				return nil, fmt.Errorf("error closing rate-limited response body: %w", err)
+			}
+		}
+
+		timer := time.NewTimer(time.Duration(math.Pow(2, float64(i))) * time.Second)
+		select {
+		case <-req.Context().Done():
+			timer.Stop()
+			return nil, req.Context().Err()
+		case <-timer.C:
+		}
 	}
 	return nil, errTooManyRequests
 }
